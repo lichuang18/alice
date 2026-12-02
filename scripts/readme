@@ -1,14 +1,389 @@
-gcc -O2 -Wall -Wextra -pthread \
-    fig2_realdata_bench.c \
-    -o fig2_realdata_bench
+# CoPack — DAC 实验复现手册（scripts/readme）
 
+> 最后整理：2026-10-13。本文根据当时 `alice/scripts/` 中的脚本、`alice(2).zip` 源码及已完成实验记录整理。**运行前务必以服务器当前脚本和 Git 历史为准**；实验会反复销毁 `/dev/nvme1n1` 上的全部数据。
+>
+> **图号按论文最终版本**：Fig. 1 = 归一化物理数据块；Fig. 2 = Extra Space Saving；Fig. 3 = LZ4 前台 I/O；Fig. 4 = Fallback Rate。不要再使用旧文件名中的 `fig2a`、`fig2b` 作为论文编号。
 
+## 0. 一页速查：版本与实验对应关系
 
-# fig2 性能测试
-AUTO_CONFIRM=1 THREADS="1 2 4 8" ALGOS="lz4" DATASETS="enwik9 fdroid silesia linux_kernel" SYSTEMS="f2fscomp copack" ./fig2_batch_benchmark.sh
+| 论文项目 | 主要脚本 / 方法 | Git 版本与注意事项 |
+|---|---|---|
+| Fig. 1、Fig. 2：空间占用、额外空间节省 | `fig1_dataset.sh`、`fig1_f2fscomp.sh`、`fig1_copack.sh` | `b1a1f6b6310449435d837de7010a4d7c56cb0c94`（你记录的 `copack: fig1`）可作为早期实验快照；如需完全重现原论文数值，优先核对当次结果 CSV 对应的 commit |
+| Fig. 3：前台 I/O（LZ4） | `fig2_batch_benchmark.sh` + `fig2_realdata_bench.c` | **`7cdec29cb66f0aac700d407d0c7d6f1823ab427f`**（`copack: fig2a`，包含 Pair-aware Read 修复）；每配置做 5 次独立运行求均值 |
+| Fig. 4：Compression Fallback | `fig2b_fallback_batch_v2.sh` + 内核 `fallback_stats` | 需要额外的**内核 Fallback 统计补丁**；目前提供的两个 commit 不能单独证明该统计补丁已提交。先检查 sysfs 是否存在；应单独固化补丁 / 对应 commit |
+| Pair-aware Read 消融 | 前：`b1a1f6b...`；后：`7cdec29...`，相同 LZ4/enwik9/单线程顺序读命令 | 版本变化必须控制，旧版的 `21,929` 次请求等数值需核对优化前原始日志 |
 
-第一个参数作用是为了不用手动输入y，上面的脚本一键运行就会得到lz4算法的4种线程的4个数据集的3种负载类型处理的实验结果，就可以画出dac用的一张图，哦当然我画图数据是执行了5次求平均画的。
+**注意版本关系**：`b1a1f6b` 是 CoPack **已有尾块共享、但尚未加入后续 Pair-aware Read 优化**的代码；不是原生 F2FS，也不是“禁用 CoPack”。`7cdec29` 是增加读取路径优化的版本。若做正式 LZ4 前台性能比较，应使用后一版本的 CoPack，并使用同一批次的原生 F2FS-Comp 基线。
 
-后面为了期刊内容扩展，需要测试多种压缩算法时，修改lz4为其他即可。
+## 1. 测试机与数据集
 
+- Ubuntu 22.04.5 LTS；自定义 Linux **5.15.184**，本地版本后缀 `snapfs` 仅是识别标记。
+- 2 × Intel Xeon Platinum 8360Y @ 2.40 GHz；72 物理核 / 144 逻辑线程；188 GiB 内存；2 NUMA 节点。
+- Samsung PM9A3 NVMe `MZQL23T8HCLS-00B7C`，容量 3.84 TB，固件 `GDA53C2Q`。
+- 独占测试设备：`/dev/nvme1n1`；挂载点 `/home/lch/work/compress/alice/test_mount`。
+- 编译和脚本目录：`/home/lch/work/compress/alice/scripts`；源码/模块目录 `/home/lch/work/compress/alice`。
+- 统一：4 KiB block/page，`compress_log_size=2`（**16 KiB cluster**），`lz4` / `lzo` / `zstd`。
+- 数据源（注意 `fdriod` 是当前真实目录名的拼写，**不要擅自改成 `fdroid`**）：
 
+```text
+/home/lch/work/compress/data/enwik9_raw/enwik9
+/home/lch/work/compress/data/fdriod/fdroid_raw
+/home/lch/work/compress/data/silesia/silesia_raw
+/home/lch/work/compress/data/linux_kernel/linux_kernel_raw
+```
+
+- 数据描述：enwik9 ≈1 GB / 1 文件；F-Droid ≈1.63 GB / 100 APK；Silesia ≈212 MB / 12 文件；Linux Kernel ≈1.35 GB / 81,703 文件。
+- Fig. 1/2 空间实验挂载参数：
+
+```text
+mode=lfs,background_gc=off,nodiscard,compress_algorithm=<algo>,compress_log_size=2,compress_mode=fs,compress_extension=*
+```
+
+- Fig. 3 性能脚本与 Fig. 4 Fallback 脚本在上述参数基础上**额外开启 `compress_cache`**。如果将来需要直接交叉比较不同实验图的数值，先确认挂载选项差异是否会影响比较。
+
+### 每次运行前保存环境快照
+
+```bash
+cd /home/lch/work/compress/alice
+uname -a
+lsb_release -a
+lscpu | grep -E 'Model name|Socket\(s\)|Core\(s\) per socket|Thread\(s\) per core|CPU\(s\)'
+free -h
+mkfs.f2fs -V
+lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINT /dev/nvme1n1
+smartctl -i /dev/nvme1n1
+git rev-parse HEAD
+git status --short
+git log -3 --oneline
+sha256sum scripts/*.sh scripts/*.c 2>/dev/null
+```
+
+建议保存输出为 `experiment_manifest.txt`，并保留数据集源文件 SHA-256/完整文件清单；仅记录数据集名称不足以保证未来使用同一份数据。
+
+## 2. 危险操作与基本准备
+
+> ⚠️ **以下实验会执行 `mkfs.f2fs -f -O extra_attr,compression /dev/nvme1n1`，彻底清空测试盘。** `AUTO_CONFIRM=1` 代表绕过最终人工提示，不是安全开关。绝不在系统盘或包含重要数据的设备上执行。
+
+```bash
+ROOT=/home/lch/work/compress/alice
+cd "$ROOT/scripts"
+
+# 只检查：确认设备不是系统盘/挂载了其他数据
+lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINT /dev/nvme1n1
+findmnt -S /dev/nvme1n1 || true
+findmnt -rn -t f2fs,cf2fs
+findmnt -T /dev/shm -o TARGET,FSTYPE,SIZE,AVAIL
+
+# 编译应用层微基准；Fig. 3 脚本自身也会编译
+gcc -O2 -Wall -Wextra -pthread fig2_realdata_bench.c -o fig2_realdata_bench
+
+# 按当前内核构建树编译 CoPack 模块
+cd "$ROOT" && make -j16
+```
+
+要求有 `root` 权限，机器上具备 `f2fs-tools`、`gcc`、`python3`、`lsmod/modprobe/insmod`，有足够大的 `/dev/shm` 暂存完整最大数据集。原生 F2FS 模块为 `f2fs`；CoPack 自定义模块为 `cf2fs.ko`，文件系统类型 `cf2fs`。CoPack 依赖已加载的原生 `f2fs` 模块符号。
+
+## 3. Git 版本：如何回到历史实验现场
+
+```bash
+cd /home/lch/work/compress/alice
+
+git status --short           # 必须先确认工作树是否干净
+git rev-parse HEAD
+
+# Fig. 1/2 早期版本，或 Pair-aware Read 优化前的 CoPack
+git switch --detach b1a1f6b6310449435d837de7010a4d7c56cb0c94
+make -j16
+
+# Fig. 3 正式版本，或 Pair-aware Read 优化后的 CoPack
+git switch --detach 7cdec29cb66f0aac700d407d0c7d6f1823ab427f
+make -j16
+
+# 恢复主分支（先确认未修改文件）
+git switch main
+```
+
+**重要**：切换 commit **不会自动卸载内核里当前加载的旧 `cf2fs.ko`**。必须在卸载测试文件系统后重新加载目标版本模块。正式运行版本 A 和 B 的对照测试时，把 `git rev-parse HEAD`、`sha256sum cf2fs.ko`、挂载信息和 CSV 保存到各自结果目录；不能只根据源码版本推断当时内核加载了什么二进制模块。
+
+**注意 Fallback 补丁的版本管理**：如果 `git status --short` 显示有未提交修改，先在安全位置备份补丁（例如 `git diff > /home/lch/work/compress/fig2_results/uncommitted_fallback.patch`），不要直接 `git switch --detach` 导致实验版丢失，也不要假定 `7cdec29` 必然包含 `fallback_stats`。后续最好为 Fallback 计数器单独创建一个 commit/tag，例如 `dac-fallback-counters`。
+
+## 4. Fig. 1、Fig. 2：空间占用与 Extra Space Saving
+
+### 4.1 原始数据的 4 KiB 对齐基准
+
+```bash
+cd /home/lch/work/compress/alice/scripts
+bash fig1_dataset.sh
+cat /home/lch/work/compress/fig1_results/original_dataset_sizes.csv
+```
+
+脚本针对每个**普通文件**计算 `ceil(file_bytes / 4096) * 4096` 并求和；此外记录逻辑字节数、文件数量、APK 数。Fig. 1 中 Original = 1 采用 `theoretical_uncompressed_data_bytes_4k`；不是 `du`、原始目录占用或逻辑文件字节数。
+
+### 4.2 原生 F2FS 压缩和 CoPack 的 SIT 有效数据块
+
+这两个脚本目前是**单组配置脚本**，必须在文件开头修改：
+
+```bash
+# fig1_f2fscomp.sh / fig1_copack.sh 都有：
+ALGO=lz4           # lz4 / lzo / zstd
+DATASET=enwik9     # enwik9 / fdroid / silesia / linux_kernel
+```
+
+然后分别运行：
+
+```bash
+cd /home/lch/work/compress/alice/scripts
+bash fig1_f2fscomp.sh    # 原生 f2fs；按提示输入 y
+# 检查结果、核实没有其他设备占用；脚本故意保留挂载状态
+sync
+umount /home/lch/work/compress/alice/test_mount
+
+bash fig1_copack.sh     # cf2fs；按提示输入 y
+sync
+umount /home/lch/work/compress/alice/test_mount
+```
+
+对 **4 数据集 × 3 算法 × 2 系统 = 24 个配置** 分别执行（每次重新格式化）。
+
+- `fig1_f2fscomp.sh`：解析 `/proc/fs/f2fs/nvme1n1/segment_info` 中 **Data segment（0/1/2）** 的 SIT 有效块数，写入前后取差。
+- `fig1_copack.sh`：读取 `/sys/fs/cf2fs/nvme1n1/physical_data_blocks`，写入前后取差。
+- 两者保存 `before,after,used_blocks,physical_bytes`，结果目录 `/home/lch/work/compress/fig1_results/`，文件名类似 `f2fscomp_<dataset>_<algo>_<timestamp>.csv`、`copack_<dataset>_<algo>_<timestamp>.csv`。
+- 逻辑上的有效**数据块**占用不等于设备所有物理写入量，也不包含 SIT 计数口径之外的元数据开销。
+
+**画图输入**：
+
+```text
+Original_4K_Blocks = theoretical_uncompressed_data_bytes_4k / 4096
+Normalized_F2FS = F2FS.used_blocks / Original_4K_Blocks
+Normalized_CoPack = CoPack.used_blocks / Original_4K_Blocks
+ExtraSaving(%) = 100 * (F2FS.used_blocks - CoPack.used_blocks) / F2FS.used_blocks
+```
+
+- Fig. 1 用 `Normalized_F2FS/Normalized_CoPack`：Original 作为 1。
+- Fig. 2 用 `ExtraSaving(%)`：论文 12 组配置范围 1.87%–12.71%，等权平均约 5.33%。
+- **现有 `scripts/` 未包含能从 Fig.1 原始 CSV 自动重绘最终两张论文图的通用脚本**；必须保留对应绘图脚本及原始 CSV，不能只保存最终图片。不要把 `/mnt/data` 里的历史示例图或硬编码数据脚本误当作自动重算证据。
+
+## 5. Fig. 3：LZ4 前台性能（5 轮均值）
+
+### 5.1 每轮运行命令
+
+```bash
+cd /home/lch/work/compress/alice/scripts
+
+# 先看执行计划（绝不格式化）
+THREADS="1 2 4 8" ALGOS="lz4" \
+DATASETS="enwik9 fdroid silesia linux_kernel" \
+SYSTEMS="f2fscomp copack" \
+./fig2_batch_benchmark.sh --plan
+
+# 再运行一轮，确认专用测试盘后才设置 AUTO_CONFIRM=1
+AUTO_CONFIRM=1 \
+REFORMAT_EACH_DATASET=1 \
+THREADS="1 2 4 8" ALGOS="lz4" \
+DATASETS="enwik9 fdroid silesia linux_kernel" \
+SYSTEMS="f2fscomp copack" \
+./fig2_batch_benchmark.sh
+```
+
+- `AUTO_CONFIRM=1`：跳过脚本中的 `Continue ... [y/Y]` 提示；不改变测试参数。
+- `REFORMAT_EACH_DATASET=1`：每一系统 / 算法 / 数据集 / 线程数组合都重新格式化，**正式实验必须用 1**。`=0` 只可快速探索，因为删除文件不能重置段分配状态。
+- 每轮共有 **4 数据集 × 4 线程 × 2 系统 × 1 算法 = 32 组文件系统配置**；每组测 `write`、`seqread`、`randread`，共 **96 条测量**、32 次格式化。
+- 工作负载定义：`write` = 真实数据的 `pwrite` 顺序写入，单次最多 256 KiB，并将最终 `syncfs()` 计入时间；`seqread` = `pread` 顺序读取；`randread` = 每个 16 KiB cluster 伪随机抽取一个 4 KiB 页访问。每个文件内可并行 1/2/4/8 个线程；**多文件数据集按文件逐一处理，并不意味着对 81,703 个文件全局并发 8 个线程**。
+- C 程序使用 32 KiB 边界分割顺序读写线程范围；随机顺序使用固定种子 `2027`，并与文件路径哈希相结合。
+- 读取前执行 `syncfs()` 与 `drop_caches=3`；通过 `/sys/class/block/<device>/stat` 的设备层字节/请求数复核读缓存命中问题。
+- `throughput_MiB_s` 为 `processed_bytes / total_seconds / 2^20`；随机读的 `IOPS=operations/total_seconds`（每个随机 `pread` 记一次操作）。
+- 结果目录：`/home/lch/work/compress/fig2_results/fig2_batch_<timestamp>_<pid>/`，含 `raw_summary.csv`、`fig2_results.csv`、逐配置 `*_write.log`、`*_seqread.log`、`*_randread.log`、`*_mount.txt` 等。
+
+### 5.2 五次独立实验与论文均值
+
+**上面的命令只完成一轮！它不会自动运行五轮。** 正式论文的 Fig. 3 需要完整地重复 **5 次**，每次使用新的 `fig2_batch_...` 输出目录。切勿把同一次批处理里的三种 I/O 模式当作三轮。
+
+建议写成：
+
+```bash
+cd /home/lch/work/compress/alice/scripts
+for run in 1 2 3 4 5; do
+  echo "===== FIG3 INDEPENDENT RUN $run / 5 ====="
+  AUTO_CONFIRM=1 REFORMAT_EACH_DATASET=1 \
+  THREADS="1 2 4 8" ALGOS="lz4" \
+  DATASETS="enwik9 fdroid silesia linux_kernel" \
+  SYSTEMS="f2fscomp copack" \
+  ./fig2_batch_benchmark.sh
+  echo "===== FINISHED RUN $run ====="
+done
+```
+
+执行前确认没有其他进程使用测试设备；建议每一轮结束检查日志错误、缺失项和实际文件系统模块版本。若任一配置失败，该轮应标记为不完整，不能简单从余下轮次挑选最好看的结果。
+
+Fig. 3 最终 5 轮的每个 `(system,dataset,algorithm,workers,mode)` 组合应有**恰好 5 条结果**。分别对吞吐量或 IOPS 取**算术均值**，不是先把所有文件的速度简单平均。本文现有 `plot_fig2a_lz4_mean_165mm_v5.py` 将已汇总的均值**硬编码在 `DATA` 字典中**；若重新运行实验，必须先重新汇总 CSV 并替换字典中的数字，再生成新图。
+
+```bash
+python3 plot_fig2a_lz4_mean_165mm_v5.py
+# 得到同目录 fig2a_lz4_mean_165mm_v5.pdf/.png/.svg
+```
+
+若使用随附 `summarize_fig3_five_runs.py`，可从 5 个 CSV 重新产生均值 CSV：
+
+```bash
+python3 summarize_fig3_five_runs.py \
+  /home/lch/work/compress/fig2_results/fig2_batch_RUN1/fig2_results.csv \
+  /home/lch/work/compress/fig2_results/fig2_batch_RUN2/fig2_results.csv \
+  /home/lch/work/compress/fig2_results/fig2_batch_RUN3/fig2_results.csv \
+  /home/lch/work/compress/fig2_results/fig2_batch_RUN4/fig2_results.csv \
+  /home/lch/work/compress/fig2_results/fig2_batch_RUN5/fig2_results.csv \
+  --output /home/lch/work/compress/fig2_results/fig3_lz4_means.csv
+```
+
+论文采用的新编号是 Fig. 3；即使绘图脚本历史文件名为 `fig2a_*`，也不要再在论文中引用 Fig. 2(a)。
+
+### 5.3 扩展到 LZO / ZSTD
+
+```bash
+AUTO_CONFIRM=1 REFORMAT_EACH_DATASET=1 \
+THREADS="1 2 4 8" ALGOS="lzo zstd" \
+DATASETS="enwik9 fdroid silesia linux_kernel" \
+SYSTEMS="f2fscomp copack" \
+./fig2_batch_benchmark.sh
+```
+
+原有 DAC Fig. 3 **仅采用 LZ4**；扩展算法的结果应独立整理，不能与现有 LZ4 五轮均值混淆。
+
+## 6. Fig. 4：Compression Fallback（12 个 CoPack 写入实验）
+
+### 6.1 运行前验证计数补丁
+
+```bash
+cd /home/lch/work/compress/alice/scripts
+# 该接口在加载 CoPack 并挂载 nvme1n1 后出现
+cat /sys/fs/cf2fs/nvme1n1/fallback_stats
+python3 check_fig2b_fallback_stats.py /sys/fs/cf2fs/nvme1n1/fallback_stats
+```
+
+**注意**：刚挂载、尚未产生压缩候选时，`total_clusters=0`，所以 `check_fig2b_fallback_stats.py` 会因 `n>0` 的验证条件失败；应**写入并完成 syncfs 后**再运行校验。正式脚本会自动检查计数器初始化为零及写后自洽性。
+
+内核输出的七个字段：
+
+```text
+total_clusters
+f2fs_not_worth
+copack_fallback
+rescued_clusters
+successful_pairs
+extra_raw_clusters
+incomplete_raw_attempts
+```
+
+关键恒等关系：
+
+```text
+f2fs_not_worth = copack_fallback + rescued_clusters - extra_raw_clusters
+```
+
+其中 `f2fs_not_worth` 是在 **CoPack 同一次压缩判断** 中按原生 F2FS 阈值推导的 **F2FS-Comp equivalent**，并非一次独立挂载原生 F2FS 的 fallback 统计。`copack_fallback` 才是 CoPack 实际未压缩回退的簇数。统计以**单个符合条件的 cluster** 为单位；成功配对并不自动计两个回退。`extra_raw_clusters` / `incomplete_raw_attempts` 正常应为 0；必须保存异常记录。
+
+### 6.2 批量运行
+
+```bash
+cd /home/lch/work/compress/alice/scripts
+
+DATASETS="enwik9 fdroid silesia linux_kernel" ALGOS="lz4 lzo zstd" \
+./fig2b_fallback_batch_v2.sh --plan
+
+AUTO_CONFIRM=1 \
+DATASETS="enwik9 fdroid silesia linux_kernel" ALGOS="lz4 lzo zstd" \
+./fig2b_fallback_batch_v2.sh
+```
+
+- Fig. 4 固定 **1 线程**，4 数据集 × 3 算法 = **12 次 CoPack 写入、12 次格式化**；每次得到等效 F2FS-Comp 和实际 CoPack 两个回退率，即 **24 个图上数值**。
+- 此脚本从 `/dev/shm` 逐数据集暂存源数据，使用已有 `fig2_realdata_bench.c --mode write`，`syncfs()` 后读取 `/sys/fs/cf2fs/nvme1n1/fallback_stats`。
+- 内核模块需预先 `make -j16`；脚本编译用户程序，但**不负责给内核打补丁**。
+- 结果目录：`/home/lch/work/compress/fig2_results/fig2b_fallback_<timestamp>_<pid>/`。
+- 主要文件：`fig2b_fallback_wide.csv`（原始计数和两列百分比）、`fig2b_fallback_plot.csv`（按系统分行、方便绘图），每配置还有 `*_before.stats`、`*_after.stats`、`*_write.log`、`*_mount.txt`、`*_mkfs.log`。
+
+```text
+F2FS-Comp equivalent rate (%) = 100 * f2fs_not_worth / total_clusters
+CoPack actual rate (%)        = 100 * copack_fallback / total_clusters
+```
+
+**簇数边界容易踩坑**：压缩候选的“四页完整簇”是指四个内存页槽位有效；文件最后一簇即使不足 16 KiB，只要大小超过 12 KiB，仍可能形成 4 个页槽位。`v2` 的核验已经修复旧版按 `size // 16384` 估算上界的错误。**优先使用 `fig2b_fallback_batch_v2.sh`，不要用原始 `fig2b_fallback_batch.sh` 或旧的未修正版。**
+
+绘图脚本（需确保其在 `scripts/`）：
+
+```bash
+python3 plot_fig2b_fallback_88mm_v3.py
+# 得到 fig2b_fallback_88mm_v3.pdf/.png/.svg
+```
+
+该绘图脚本**同样硬编码了当次 12 组回退百分比**；新测量后必须先从 `fig2b_fallback_wide.csv` 更新 `DATA`，再绘图。图中 enwik9 / Linux Kernel 使用千分比 (‰)，Silesia / F-Droid 使用百分比 (%)。论文中这是 **Fig. 4**，不再引用旧编号 Fig. 2(b)。
+
+## 7. 机制计数与 Pair-aware Read 消融（文字结果，不另出图）
+
+### 7.1 共享块贡献
+
+- 从 Fig. 1/2 的两个系统同算法 `used_blocks` 得到 `saved_blocks = F2FS.used_blocks - CoPack.used_blocks`。
+- 从 Fig. 4 的 `successful_pairs` 得到配对成功数。对于 enwik9，已观察到 LZ4 / LZO / ZSTD 的 `(successful_pairs,saved_blocks)` 分别是 `(17620,17620)`、`(21554,21554)`、`(2708,2708)`。
+- enwik9 + LZ4 统计显示 `f2fs_not_worth = 0`、`rescued_clusters = 0`，仍有 17,620 个成功 Pair；可证明普通值得单簇压缩的数据也能通过共享尾块继续节省空间。
+- 上述“每 Pair 节省一块”的对应关系是该数据集的实验现象，**不要不加条件地推广到任何写入/删除/回收状态**。
+
+### 7.2 Pair-aware Read 消融
+
+**目标**：同一个 enwik9、LZ4、单线程、冷缓存顺序读测试，比较前后两版 CoPack；并保存原始 `*_seqread.log` / CSV。
+
+```bash
+# A 组：Pair-aware Read 优化前
+cd /home/lch/work/compress/alice
+git switch --detach b1a1f6b6310449435d837de7010a4d7c56cb0c94
+make -j16
+cd scripts
+AUTO_CONFIRM=1 THREADS="1" ALGOS="lz4" DATASETS="enwik9" SYSTEMS="copack" ./fig2_batch_benchmark.sh
+
+# B 组：优化后（卸载旧模块、切换源码再构建；脚本负责模块重载）
+cd /home/lch/work/compress/alice
+git switch --detach 7cdec29cb66f0aac700d407d0c7d6f1823ab427f
+make -j16
+cd scripts
+AUTO_CONFIRM=1 THREADS="1" ALGOS="lz4" DATASETS="enwik9" SYSTEMS="copack" ./fig2_batch_benchmark.sh
+```
+
+**历史观察值**：优化前 21,929 次请求、698,982,400 B；优化后 4,249 次请求、626,810,880 B，对应请求数约 −80.6%、读取字节约 −10.3%。**该优化前数字尚缺少在此次整理中可核对的原始日志**，正式引用前应重新取得 A/B 原始 CSV，并确认模块和挂载选项完全一致。优化后的单次对照并不等于正式五轮均值。
+
+## 8. 运行检查与常见问题
+
+1. **命令设置了 `AUTO_CONFIRM=1` 却还在问 y？** 检查 `scripts/fig2_batch_benchmark.sh` 是否为含 `if [[ "${AUTO_CONFIRM:-0}" == "1" ]]` 的版本。旧的独立拷贝 `/mnt/data/fig2_batch_benchmark.sh` 曾经没有此逻辑；本项目 `alice(2).zip` 内的版本已经支持。**Fig.1 脚本仍然会手动询问 y。**
+2. **`cf2fs` 无法加载**：确认先加载原生 `f2fs`；无其他 F2FS/CoPack 挂载点；`uname -r` 对应当前模块构建内核；检查 `dmesg`；`rmmod` 前必须卸载挂载点。
+3. **`fallback_stats` 不存在**：说明当前加载的 `cf2fs.ko` 未包含相关统计补丁、加载的是旧模块，或尚未挂载相应设备；不要把它当成原生 F2FS 功能。
+4. **`total_clusters` 比 `sum(size // 16384)` 多**：可能来自占四个内存页但最后页不满 4 KiB 的文件尾部簇，使用 `v2` 页级上界判断。
+5. **`extra_raw_clusters` / `incomplete_raw_attempts` 非零**：先检查失败原因，不要简单把所有 CoPack 回退等同于压缩收益不足。
+6. **当前 CoPack 原型限制**：现有隐藏共享块实现中，已经 CoPack 配对的 cluster 覆盖写被拒绝（`-EOPNOTSUPP`）；配对前还要求同一 node page，且跳过某些不受支持的加密、对齐场景。**以上论文测试是新格式化后的一次性数据集写入；不要由此声称已完成任意覆盖写、GC 重定位、崩溃恢复的完整支持验证。**
+7. **内核版本**：`5.15.184snapfs` 与 `5.15.184` 指同一基础内核，`snapfs` 是你自行加的标记。
+8. **避免混淆数据单位**：4 KiB `blocks`、bytes、MiB/s、IOPS、百分比与千分比、`sysfs` 中的 cluster 数不能混用。
+
+## 9. 建议归档结构（每次论文定稿）
+
+```text
+paper_snapshot_YYYYMMDD/
+  manifest.txt                    # uname/git commit/git status/module SHA/SSD/mount options
+  source_checksums.sha256         # 测试源码与数据集校验和
+  fig1_fig2_space/
+    original_dataset_sizes.csv
+    f2fscomp_*.csv
+    copack_*.csv
+  fig3_performance_lz4/
+    run1/fig2_results.csv ... run5/fig2_results.csv
+    five_run_mean.csv
+    fig3_final.pdf
+  fig4_fallback/
+    fig2b_fallback_wide.csv
+    fig2b_fallback_plot.csv
+    *_after.stats
+    fig4_final.pdf
+  plots/
+    plot_fig2a_lz4_mean_165mm_v5.py
+    plot_fig2b_fallback_88mm_v3.py
+  notes/
+    ablation_before.csv
+    ablation_after.csv
+    dmesg_excerpt.txt
+```
+
+论文最终图号仅由正文决定；历史脚本名不必重命名，以免误伤原始记录和复现命令。

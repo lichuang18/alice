@@ -3657,6 +3657,17 @@ static void init_sb_info(struct f2fs_sb_info *sbi)
 	for (i = 0; i < META; i++)
 		atomic_set(&sbi->wb_sync_req[i], 0);
 
+#ifdef CONFIG_F2FS_FS_COMPRESSION
+	/* Per-mount Fig.2(b) counters; never persist in the filesystem. */
+	atomic64_set(&sbi->fallback_stats.total_clusters, 0);
+	atomic64_set(&sbi->fallback_stats.f2fs_not_worth, 0);
+	atomic64_set(&sbi->fallback_stats.copack_fallback, 0);
+	atomic64_set(&sbi->fallback_stats.rescued_clusters, 0);
+	atomic64_set(&sbi->fallback_stats.successful_pairs, 0);
+	atomic64_set(&sbi->fallback_stats.extra_raw_clusters, 0);
+	atomic64_set(&sbi->fallback_stats.incomplete_raw_attempts, 0);
+#endif
+
 	INIT_LIST_HEAD(&sbi->s_list);
 	mutex_init(&sbi->umount_mutex);
 	init_rwsem(&sbi->io_order_lock);

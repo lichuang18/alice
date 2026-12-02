@@ -1,0 +1,259 @@
+diff --git a/compress.c b/compress.c
+index cf2e0db..f462e2d 100644
+--- a/compress.c
++++ b/compress.c
+@@ -1755,11 +1755,54 @@ static void f2fs_copack_drop_cpages(struct compress_ctx *cc)
+ 	cc->nr_cpages = 0;
+ }
+ 
++/*
++ * Fig.2(b): record one cluster after its write was successfully submitted.
++ * f2fs_not_worth is the native N-1-page test, regardless of whether the
++ * CoPack writer was tried or succeeded.  The actual CoPack outcome is an
++ * independent observation.  This helper never affects an I/O decision.
++ */
++static void f2fs_record_fallback_cluster(struct inode *inode,
++		bool f2fs_not_worth, bool wrote_raw, bool paired)
++{
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++
++	atomic64_inc(&sbi->fallback_stats.total_clusters);
++	if (f2fs_not_worth)
++		atomic64_inc(&sbi->fallback_stats.f2fs_not_worth);
++	if (wrote_raw)
++		atomic64_inc(&sbi->fallback_stats.copack_fallback);
++	if (paired && f2fs_not_worth)
++		atomic64_inc(&sbi->fallback_stats.rescued_clusters);
++	if (wrote_raw && !f2fs_not_worth)
++		atomic64_inc(&sbi->fallback_stats.extra_raw_clusters);
++}
++
++/*
++ * f2fs_write_raw_pages() can return 0 after skipping clean/writeback pages.
++ * Do not present such an incomplete submission as a finalized cluster.
++ * The benchmark must reject incomplete_raw_attempts != 0 rather than silently
++ * reporting a misleading fallback rate.  Intended for clean write-once runs.
++ */
++static void f2fs_record_raw_cluster(struct compress_ctx *cc,
++		bool f2fs_not_worth, int nr_submitted)
++{
++	if (nr_submitted == (int)cc->cluster_size) {
++		f2fs_record_fallback_cluster(cc->inode, f2fs_not_worth,
++					true, false);
++	} else {
++		atomic64_inc(&F2FS_I_SB(cc->inode)->fallback_stats.
++				incomplete_raw_attempts);
++	}
++}
++
+ static int f2fs_finish_pair_side(struct compress_ctx *cc, int comp_ret,
+ 				int *submitted,
+ 				struct writeback_control *wbc,
+ 				enum iostat_type io_type)
+ {
++	bool f2fs_not_worth = comp_ret == -EAGAIN ||
++		(!comp_ret && cc->nr_cpages >= cc->cluster_size);
++	int submitted_before = *submitted;
+ 	int err;
+ 
+ 	/*
+@@ -1768,9 +1811,14 @@ static int f2fs_finish_pair_side(struct compress_ctx *cc, int comp_ret,
+ 	 * result is useful only if the pair is actually CoPacked; otherwise fall
+ 	 * back to the original raw cluster.
+ 	 */
+-	if (!comp_ret && cc->nr_cpages < cc->cluster_size)
+-		return f2fs_write_compressed_pages(cc, submitted, wbc, io_type,
++	if (!comp_ret && cc->nr_cpages < cc->cluster_size) {
++		err = f2fs_write_compressed_pages(cc, submitted, wbc, io_type,
+ 						COMPRESS_ADDR);
++		if (!err)
++			f2fs_record_fallback_cluster(cc->inode, false,
++							false, false);
++		return err;
++	}
+ 
+ 	if (!comp_ret)
+ 		f2fs_copack_drop_cpages(cc);
+@@ -1778,6 +1826,9 @@ static int f2fs_finish_pair_side(struct compress_ctx *cc, int comp_ret,
+ 	if (!comp_ret || comp_ret == -EAGAIN) {
+ 		add_compr_block_stat(cc->inode, cc->cluster_size);
+ 		err = f2fs_write_raw_pages(cc, submitted, wbc, io_type);
++		if (!err)
++			f2fs_record_raw_cluster(cc, f2fs_not_worth,
++					*submitted - submitted_before);
+ 		f2fs_put_rpages_wbc(cc, wbc, false, 0);
+ 		f2fs_destroy_compress_ctx(cc, false);
+ 		return err;
+@@ -2189,6 +2240,7 @@ int f2fs_write_copack_pair(struct compress_ctx *even,
+ 	unsigned int even_tail = 0, odd_tail = 0;
+ 	unsigned int stock_blocks, copack_blocks;
+ 	int even_ret, odd_ret;
++	bool even_f2fs_not_worth, odd_f2fs_not_worth;
+ 	int even_submitted = 0, odd_submitted = 0;
+ 	int ret = 0, err;
+ 
+@@ -2233,6 +2285,10 @@ int f2fs_write_copack_pair(struct compress_ctx *even,
+ 	if (!f2fs_copack_eligible(even, odd, &even_tail, &odd_tail))
+ 		goto stock_compressed;
+ 
++	/* Both candidate sizes must be captured before pair commit destroys cc. */
++	even_f2fs_not_worth = even->nr_cpages >= even->cluster_size;
++	odd_f2fs_not_worth = odd->nr_cpages >= odd->cluster_size;
++
+ 	stock_blocks = even->nr_cpages + odd->nr_cpages;
+ 	copack_blocks = (even->nr_cpages - 1) + 1 + (odd->nr_cpages - 1);
+ 
+@@ -2241,6 +2297,13 @@ int f2fs_write_copack_pair(struct compress_ctx *even,
+ 	if (!err) {
+ 		f2fs_bug_on(F2FS_I_SB(even->inode),
+ 				stock_blocks != copack_blocks + 1);
++		/* One successful pair means TWO saved compressed clusters. */
++		f2fs_record_fallback_cluster(even->inode,
++					even_f2fs_not_worth, false, true);
++		f2fs_record_fallback_cluster(odd->inode,
++					odd_f2fs_not_worth, false, true);
++		atomic64_inc(&F2FS_I_SB(even->inode)->fallback_stats.
++				successful_pairs);
+ 		return 0;
+ 	}
+ 	if (err != -EAGAIN) {
+@@ -2282,6 +2345,8 @@ int f2fs_write_multi_pages(struct compress_ctx *cc,
+ 					struct writeback_control *wbc,
+ 					enum iostat_type io_type)
+ {
++	bool may_compress;
++	bool f2fs_not_worth = false;
+ 	int err;
+ 
+ 	*submitted = 0;
+@@ -2290,9 +2355,11 @@ int f2fs_write_multi_pages(struct compress_ctx *cc,
+ 		f2fs_destroy_compress_ctx(cc, false);
+ 		return -EOPNOTSUPP;
+ 	}
+-	if (cluster_may_compress(cc)) {
++	may_compress = cluster_may_compress(cc);
++	if (may_compress) {
+ 		err = f2fs_compress_pages(cc);
+ 		if (err == -EAGAIN) {
++			f2fs_not_worth = true;
+ 			add_compr_block_stat(cc->inode, cc->cluster_size);
+ 			goto write;
+ 		} else if (err) {
+@@ -2302,14 +2369,19 @@ int f2fs_write_multi_pages(struct compress_ctx *cc,
+ 
+ 		err = f2fs_write_compressed_pages(cc, submitted,
+ 							wbc, io_type, COMPRESS_ADDR);
+-		if (!err)
++		if (!err) {
++			f2fs_record_fallback_cluster(cc->inode, false,
++							false, false);
+ 			return 0;
++		}
+ 		f2fs_bug_on(F2FS_I_SB(cc->inode), err != -EAGAIN);
+ 	}
+ write:
+ 	f2fs_bug_on(F2FS_I_SB(cc->inode), *submitted);
+ 
+ 	err = f2fs_write_raw_pages(cc, submitted, wbc, io_type);
++	if (may_compress && !err)
++		f2fs_record_raw_cluster(cc, f2fs_not_worth, *submitted);
+ 	f2fs_put_rpages_wbc(cc, wbc, false, 0);
+ destroy_out:
+ 	f2fs_destroy_compress_ctx(cc, false);
+diff --git a/f2fs.h b/f2fs.h
+index 21c03d7..91a07ae 100644
+--- a/f2fs.h
++++ b/f2fs.h
+@@ -1811,6 +1811,18 @@ struct f2fs_sb_info {
+ 	u64 compr_saved_block;
+ 	u32 compr_new_inode;
+ 
++	/* Fig.2(b): one cluster is one observation, never one pair. */
++	struct {
++		atomic64_t total_clusters;
++		atomic64_t f2fs_not_worth;
++		atomic64_t copack_fallback;
++		atomic64_t rescued_clusters;
++		atomic64_t successful_pairs;
++		atomic64_t extra_raw_clusters;
++		/* Raw write returned without submitting every logical page. */
++		atomic64_t incomplete_raw_attempts;
++	} fallback_stats;
++
+ 	/* For compressed block cache */
+ 	struct inode *compress_inode;		/* cache compressed blocks */
+ 	unsigned int compress_percent;		/* cache page percentage */
+diff --git a/super.c b/super.c
+index 80961cb..eaacbde 100644
+--- a/super.c
++++ b/super.c
+@@ -3657,6 +3657,17 @@ static void init_sb_info(struct f2fs_sb_info *sbi)
+ 	for (i = 0; i < META; i++)
+ 		atomic_set(&sbi->wb_sync_req[i], 0);
+ 
++#ifdef CONFIG_F2FS_FS_COMPRESSION
++	/* Per-mount Fig.2(b) counters; never persist in the filesystem. */
++	atomic64_set(&sbi->fallback_stats.total_clusters, 0);
++	atomic64_set(&sbi->fallback_stats.f2fs_not_worth, 0);
++	atomic64_set(&sbi->fallback_stats.copack_fallback, 0);
++	atomic64_set(&sbi->fallback_stats.rescued_clusters, 0);
++	atomic64_set(&sbi->fallback_stats.successful_pairs, 0);
++	atomic64_set(&sbi->fallback_stats.extra_raw_clusters, 0);
++	atomic64_set(&sbi->fallback_stats.incomplete_raw_attempts, 0);
++#endif
++
+ 	INIT_LIST_HEAD(&sbi->s_list);
+ 	mutex_init(&sbi->umount_mutex);
+ 	init_rwsem(&sbi->io_order_lock);
+diff --git a/sysfs.c b/sysfs.c
+index 0f8b95c..2a6e19c 100644
+--- a/sysfs.c
++++ b/sysfs.c
+@@ -119,6 +119,29 @@ static ssize_t physical_data_blocks_show(struct f2fs_attr *a,
+ 	return sysfs_emit(buf, "%llu\n", (unsigned long long)blocks);
+ }
+ 
++#ifdef CONFIG_F2FS_FS_COMPRESSION
++/* Fig.2(b): read only after a successful syncfs and while writes are idle. */
++static ssize_t fallback_stats_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return sysfs_emit(buf,
++		"total_clusters %lld\n"
++		"f2fs_not_worth %lld\n"
++		"copack_fallback %lld\n"
++		"rescued_clusters %lld\n"
++		"successful_pairs %lld\n"
++		"extra_raw_clusters %lld\n"
++		"incomplete_raw_attempts %lld\n",
++		(long long)atomic64_read(&sbi->fallback_stats.total_clusters),
++		(long long)atomic64_read(&sbi->fallback_stats.f2fs_not_worth),
++		(long long)atomic64_read(&sbi->fallback_stats.copack_fallback),
++		(long long)atomic64_read(&sbi->fallback_stats.rescued_clusters),
++		(long long)atomic64_read(&sbi->fallback_stats.successful_pairs),
++		(long long)atomic64_read(&sbi->fallback_stats.extra_raw_clusters),
++		(long long)atomic64_read(&sbi->fallback_stats.incomplete_raw_attempts));
++}
++#endif
++
+ static ssize_t ovp_segments_show(struct f2fs_attr *a,
+ 		struct f2fs_sb_info *sbi, char *buf)
+ {
+@@ -760,6 +783,9 @@ F2FS_GENERAL_RO_ATTR(encoding);
+ F2FS_GENERAL_RO_ATTR(mounted_time_sec);
+ F2FS_GENERAL_RO_ATTR(main_blkaddr);
+ F2FS_GENERAL_RO_ATTR(physical_data_blocks);
++#ifdef CONFIG_F2FS_FS_COMPRESSION
++F2FS_GENERAL_RO_ATTR(fallback_stats);
++#endif
+ #ifdef CONFIG_F2FS_STAT_FS
+ F2FS_STAT_ATTR(STAT_INFO, f2fs_stat_info, cp_foreground_calls, cp_count);
+ F2FS_STAT_ATTR(STAT_INFO, f2fs_stat_info, cp_background_calls, bg_cp_count);
+@@ -883,6 +909,7 @@ static struct attribute *f2fs_attrs[] = {
+ 	ATTR_LIST(compr_written_block),
+ 	ATTR_LIST(compr_saved_block),
+ 	ATTR_LIST(compr_new_inode),
++	ATTR_LIST(fallback_stats),
+ #endif
+ 	/* For ATGC */
+ 	ATTR_LIST(atgc_candidate_ratio),

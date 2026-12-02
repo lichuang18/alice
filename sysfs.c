@@ -119,6 +119,29 @@ static ssize_t physical_data_blocks_show(struct f2fs_attr *a,
 	return sysfs_emit(buf, "%llu\n", (unsigned long long)blocks);
 }
 
+#ifdef CONFIG_F2FS_FS_COMPRESSION
+/* Fig.2(b): read only after a successful syncfs and while writes are idle. */
+static ssize_t fallback_stats_show(struct f2fs_attr *a,
+		struct f2fs_sb_info *sbi, char *buf)
+{
+	return sysfs_emit(buf,
+		"total_clusters %lld\n"
+		"f2fs_not_worth %lld\n"
+		"copack_fallback %lld\n"
+		"rescued_clusters %lld\n"
+		"successful_pairs %lld\n"
+		"extra_raw_clusters %lld\n"
+		"incomplete_raw_attempts %lld\n",
+		(long long)atomic64_read(&sbi->fallback_stats.total_clusters),
+		(long long)atomic64_read(&sbi->fallback_stats.f2fs_not_worth),
+		(long long)atomic64_read(&sbi->fallback_stats.copack_fallback),
+		(long long)atomic64_read(&sbi->fallback_stats.rescued_clusters),
+		(long long)atomic64_read(&sbi->fallback_stats.successful_pairs),
+		(long long)atomic64_read(&sbi->fallback_stats.extra_raw_clusters),
+		(long long)atomic64_read(&sbi->fallback_stats.incomplete_raw_attempts));
+}
+#endif
+
 static ssize_t ovp_segments_show(struct f2fs_attr *a,
 		struct f2fs_sb_info *sbi, char *buf)
 {
@@ -760,6 +783,9 @@ F2FS_GENERAL_RO_ATTR(encoding);
 F2FS_GENERAL_RO_ATTR(mounted_time_sec);
 F2FS_GENERAL_RO_ATTR(main_blkaddr);
 F2FS_GENERAL_RO_ATTR(physical_data_blocks);
+#ifdef CONFIG_F2FS_FS_COMPRESSION
+F2FS_GENERAL_RO_ATTR(fallback_stats);
+#endif
 #ifdef CONFIG_F2FS_STAT_FS
 F2FS_STAT_ATTR(STAT_INFO, f2fs_stat_info, cp_foreground_calls, cp_count);
 F2FS_STAT_ATTR(STAT_INFO, f2fs_stat_info, cp_background_calls, bg_cp_count);
@@ -883,6 +909,7 @@ static struct attribute *f2fs_attrs[] = {
 	ATTR_LIST(compr_written_block),
 	ATTR_LIST(compr_saved_block),
 	ATTR_LIST(compr_new_inode),
+	ATTR_LIST(fallback_stats),
 #endif
 	/* For ATGC */
 	ATTR_LIST(atgc_candidate_ratio),

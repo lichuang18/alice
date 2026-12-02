@@ -1811,6 +1811,18 @@ struct f2fs_sb_info {
 	u64 compr_saved_block;
 	u32 compr_new_inode;
 
+	/* Fig.2(b): one cluster is one observation, never one pair. */
+	struct {
+		atomic64_t total_clusters;
+		atomic64_t f2fs_not_worth;
+		atomic64_t copack_fallback;
+		atomic64_t rescued_clusters;
+		atomic64_t successful_pairs;
+		atomic64_t extra_raw_clusters;
+		/* Raw write returned without submitting every logical page. */
+		atomic64_t incomplete_raw_attempts;
+	} fallback_stats;
+
 	/* For compressed block cache */
 	struct inode *compress_inode;		/* cache compressed blocks */
 	unsigned int compress_percent;		/* cache page percentage */
